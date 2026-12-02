@@ -102,6 +102,7 @@
 #include <ArduinoJson.h>
 #include <DNSServer.h>
 #include "./DHT.h"
+#include "./eaqi.h"
 #include <Adafruit_HTU21DF.h>
 #include <Adafruit_AHTX0.h>
 #if defined(ESP8266)
@@ -2800,7 +2801,11 @@ static void display_values()
 			}
 			display_lines[0] = std::move(tmpl(F("PM2.5: {v} µg/m³"), check_display_value(pm25_value, -1, 1, 6)));
 			display_lines[1] = std::move(tmpl(F("PM10: {v} µg/m³"), check_display_value(pm10_value, -1, 1, 6)));
-			display_lines[2] = emptyString;
+			// -ofg5, Issue #14: Luftqualitaetsindex der EEA aus dem aktuellen Wert
+			{
+				const uint8_t eaqi = eaqi_stufe(pm25_value, pm10_value);
+				display_lines[2] = eaqi ? String(F("EAQI: ")) + eaqi_bezeichnung(eaqi) + " (" + String(eaqi) + ")" : emptyString;
+			}
 			break;
 		case 2:
 			display_header = FPSTR(SENSORS_SPS30);
