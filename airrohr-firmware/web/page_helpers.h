@@ -17,6 +17,7 @@
 
 #include "../defines.h"
 #include "../ext_def.h"
+#include "../send_aussetzer.h"
 #include "../utils.h"
 #include "../html-content.h"
 #include "../intl.h"
@@ -39,6 +40,7 @@ extern unsigned long count_sends;
 extern unsigned long last_update_attempt;
 extern unsigned long time_point_device_start_ms;
 extern uint32_t min_free_heap;
+extern SendAussetzer send_aussetzer[];
 extern unsigned long sending_time;
 extern unsigned long starttime;
 extern unsigned long act_milli;

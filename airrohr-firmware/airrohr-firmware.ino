@@ -142,6 +142,7 @@
 #include "./utils.h"
 #include "defines.h"
 #include "ext_def.h"
+#include "send_aussetzer.h"
 #include "html-content.h"
 #include "./web/page_helpers.h"
 #include "./web/pages.h"
@@ -728,6 +729,23 @@ unsigned long cycle_send_deadline = 0;
 uint8_t cycle_send_successes = 0;
 uint8_t consecutive_silent_failures = 0;
 constexpr uint8_t SILENT_FAILURE_THRESHOLD = 3;
+
+// Issue #11 (-ofg6): Aussetzer je Push-Ziel (send_aussetzer.h). Ein Ziel ohne
+// Antwort wird im selben Zyklus nicht noch einmal versucht und setzt nach
+// mehreren Fehlzyklen in Folge 1, 2, 4, hoechstens 8 Zyklen aus.
+// cycle_send_ausgesetzt zaehlt Pushes, die im Zyklus wegen einer Pause
+// entfielen: Ein Zyklus ganz ohne Erfolg zaehlt fuer die Silent-Failure-
+// Erkennung auch dann, wenn alle Ziele pausieren.
+SendAussetzer send_aussetzer[LoggerCount];
+uint8_t cycle_send_ausgesetzt = 0;
+
+static void aussetzerAlleZuruecksetzen()
+{
+	for (unsigned int i = 0; i < LoggerCount; ++i)
+	{
+		aussetzer_reset(send_aussetzer[i]);
+	}
+}
 
 unsigned long last_page_load = millis();
 
@@ -1987,6 +2005,44 @@ static WiFiClient *getNewLoggerWiFiClient(const LoggerEntry logger)
 }
 
 /*****************************************************************
+ * Issue #11 (-ofg6): zwischen zwei Pushes die Weboberflaeche      *
+ * bedienen, damit sie waehrend des Sendezyklus nicht bis zu 90 s *
+ * haengt. Nur mit genug Heap: Eine Seite baut ihren Inhalt als   *
+ * String auf, waehrend der Zyklus seine Daten noch haelt.        *
+ *****************************************************************/
+static void zwischenDenPushes()
+{
+	if (ESP.getFreeHeap() > 16000)
+	{
+		server.handleClient();
+	}
+#if defined(ESP8266)
+	MDNS.update();
+#endif
+	yield();
+}
+
+// Issue #11 (-ofg6): false, wenn das Ziel in diesem Zyklus aussetzt oder
+// schon ohne Antwort blieb.
+static bool pushErlaubt(const LoggerEntry logger)
+{
+	if (aussetzer_versuchen(send_aussetzer[logger]))
+	{
+		return true;
+	}
+	if (send_aussetzer[logger].ausgesetzt_im_zyklus)
+	{
+		cycle_send_ausgesetzt++;
+		debug_outln_info(F("## Target paused, skipping push: "), String((int)logger));
+	}
+	else
+	{
+		debug_outln_info(F("## Target unreachable this cycle, skipping push: "), String((int)logger));
+	}
+	return false;
+}
+
+/*****************************************************************
  * send data to rest api                                         *
  *****************************************************************/
 static unsigned long sendData(const LoggerEntry logger, const String &data, const int pin, const char *host, const char *url)
@@ -2012,11 +2068,17 @@ static unsigned long sendData(const LoggerEntry logger, const String &data, cons
 		break;
 	}
 
+	zwischenDenPushes();
+
 	// Issue #11: wenn das cycle-Budget überschritten ist, früh raus —
 	// nachfolgende Pushes blockieren sonst bis zum Watchdog-Reset.
 	if (cycle_send_deadline && millis() > cycle_send_deadline)
 	{
 		debug_outln_info(F("## Cycle deadline exceeded, skipping push"));
+		return 0;
+	}
+	if (!pushErlaubt(logger))
+	{
 		return 0;
 	}
 
@@ -2081,6 +2143,9 @@ static unsigned long sendData(const LoggerEntry logger, const String &data, cons
 	{
 		debug_outln_info(F("Failed connecting to "), s_Host);
 	}
+
+	// Issue #11 (-ofg6): erreichbar heisst, es kam ein HTTP-Status (auch 4xx/5xx).
+	aussetzer_ergebnis(send_aussetzer[logger], result > 0);
 
 	// hibbes-Patch (Issue #4): error-counter auch bei http.begin()-Fehler hochzählen
 	// (vorher: nur bei HTTP-Fehlercode > 0). Connect-Failures sind vermutlich Symptom
@@ -3614,7 +3679,7 @@ static unsigned long sendWundergroundUpdate()
 	url += F("&action=updateraw");
 
 	// GET-Push (WU akzeptiert nur GET, sendData() macht POST -> dedicated path)
-	cycle_send_attempts++;
+	zwischenDenPushes();
 	unsigned long start_send = millis();
 
 	// Issue #11: cycle-Budget check.
@@ -3623,6 +3688,12 @@ static unsigned long sendWundergroundUpdate()
 		debug_outln_info(F("WU: cycle deadline exceeded, skipping"));
 		return 0;
 	}
+	if (!pushErlaubt(LoggerWunderground))
+	{
+		return 0;
+	}
+	// -ofg6: erst nach Budget- und Aussetzer-Pruefung zaehlen, wie in sendData()
+	cycle_send_attempts++;
 
 	std::unique_ptr<WiFiClient> client(getNewLoggerWiFiClient(LoggerWunderground));
 	HTTPClient http;
@@ -3632,10 +3703,11 @@ static unsigned long sendWundergroundUpdate()
 	http.setReuse(true);
 
 	bool send_success = false;
+	int result = 0;
 	debug_outln_info(F("WU: pushing to "), FPSTR(HOST_WUNDERGROUND));
 	if (http.begin(*client, FPSTR(HOST_WUNDERGROUND), PORT_WUNDERGROUND, url, true))
 	{
-		int result = http.GET();
+		result = http.GET();
 		if (result >= HTTP_CODE_OK && result <= HTTP_CODE_ALREADY_REPORTED)
 		{
 			debug_outln_info(F("WU response: "), http.getString());
@@ -3653,6 +3725,7 @@ static unsigned long sendWundergroundUpdate()
 		debug_outln_info(F("WU connect failed"));
 	}
 
+	aussetzer_ergebnis(send_aussetzer[LoggerWunderground], result > 0);
 	if (!send_success)
 	{
 		loggerConfigs[LoggerWunderground].errors++;
@@ -4109,6 +4182,10 @@ void loop(void)
 		// Issue #11: cycle deadline neu setzen — sobald überschritten,
 		// werden weitere sendData()/sendWundergroundUpdate() früh-returned.
 		cycle_send_deadline = millis() + CYCLE_SEND_BUDGET_MS;
+		for (unsigned int i = 0; i < LoggerCount; ++i)
+		{
+			aussetzer_zyklus_beginn(send_aussetzer[i]);
+		}
 		last_signal_strength = WiFi.RSSI();
 		RESERVE_STRING(data, LARGE_STR);
 		data = FPSTR(data_first_part);
@@ -4265,7 +4342,8 @@ void loop(void)
 		// && cycle_send_successes == 0), ist der WLAN-Stack vermutlich kaputt
 		// trotz WL_CONNECTED. Nach SILENT_FAILURE_THRESHOLD Cycles in Folge
 		// erzwingen wir einen harten Disconnect+Reconnect.
-		if (cycle_send_attempts > 0 && cycle_send_successes == 0)
+		// -ofg6: auch ein Zyklus, in dem alle Ziele pausierten, ist ohne Erfolg.
+		if ((cycle_send_attempts > 0 || cycle_send_ausgesetzt > 0) && cycle_send_successes == 0)
 		{
 			++consecutive_silent_failures;
 			debug_outln_info(F("All pushes failed; consecutive silent failures: "),
@@ -4277,6 +4355,7 @@ void loop(void)
 		}
 		cycle_send_attempts = 0;
 		cycle_send_successes = 0;
+		cycle_send_ausgesetzt = 0;
 
 		if (consecutive_silent_failures >= SILENT_FAILURE_THRESHOLD)
 		{
@@ -4287,6 +4366,8 @@ void loop(void)
 			WiFi.begin(cfg::wlanssid, cfg::wlanpwd);
 			waitForWifiToConnect(20);
 			consecutive_silent_failures = 0;
+			// -ofg6: nach dem WLAN-Neustart alle Ziele sofort wieder versuchen
+			aussetzerAlleZuruecksetzen();
 		}
 
 		// reconnect to WiFi if disconnected
@@ -4296,6 +4377,7 @@ void loop(void)
 			WiFi_error_count++;
 			WiFi.reconnect();
 			waitForWifiToConnect(20);
+			aussetzerAlleZuruecksetzen();
 		}
 
 		// only do a restart after finishing sending

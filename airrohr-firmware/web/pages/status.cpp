@@ -109,7 +109,15 @@ void webserver_status()
 			const __FlashStringHelper *logger = loggerDescription(i);
 			if (logger)
 			{
-				add_table_row_from_value(page_content, logger, String(loggerConfigs[i].errors));
+				// -ofg6 (Issue #11): pausiert das Ziel gerade, steht das dabei
+				String fehler(loggerConfigs[i].errors);
+				if (send_aussetzer[i].aussetzen > 0 || send_aussetzer[i].ausgesetzt_im_zyklus)
+				{
+					fehler += F(" (paused, ");
+					fehler += String(send_aussetzer[i].aussetzen);
+					fehler += F(" more cycles)");
+				}
+				add_table_row_from_value(page_content, logger, fehler);
 			}
 		}
 	}
