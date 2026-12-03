@@ -247,7 +247,7 @@ void render_config_tab_apis(String &page_content)
 	page_content = form_checkbox(Config_send2wunderground, F("Wunderground PWS"), false);
 	page_content += FPSTR(BR_TAG);
 	page_content += FPSTR(TABLE_TAG_OPEN);
-	add_form_input(page_content, Config_wu_station_id, F("Station-ID (z.B. ***REDACTED-STATION-ID***)"), LEN_WU_STATION_ID - 1);
+	add_form_input(page_content, Config_wu_station_id, F("Station-ID (Wunderground)"), LEN_WU_STATION_ID - 1);
 	add_form_input(page_content, Config_wu_password, F("PWS-Upload-Password"), LEN_CFG_PASSWORD - 1);
 	page_content += FPSTR(TABLE_TAG_CLOSE_BR);
 
